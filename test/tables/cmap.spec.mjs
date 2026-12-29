@@ -1,7 +1,7 @@
 import assert from 'assert';
 import { unhex } from '../testutil.mjs';
 import { Parser } from '../../src/parse.mjs';
-import { parseCmapTableFormat14, parseCmapTableFormat0, makeCmapTable } from '../../src/tables/cmap.mjs';
+import cmap, { parseCmapTableFormat14, parseCmapTableFormat0, makeCmapTable } from '../../src/tables/cmap.mjs';
 import { Font, Path, Glyph, parse } from '../../src/opentype.mjs';
 import { readFileSync } from 'fs';
 const loadSync = (url, opt) => parse(readFileSync(url), opt);
@@ -72,6 +72,38 @@ describe('tables/cmap.mjs', function() {
         assert.deepEqual(glyphIds, expectedGlyphIds);
     });
 
+    describe('format 4 segment overlap', function() {
+        // cmap header with one (3, 1) record at offset 12, then a format 4 sub-table whose segments
+        // [start, end, idDelta] all have idRangeOffset 0. The final 0xFFFF segment is added here.
+        const format4 = segments => {
+            const all = segments.concat([[0xFFFF, 0xFFFF, 1]]);
+            const n = all.length;
+            const view = new DataView(new ArrayBuffer(12 + 16 + n * 8));
+            view.setUint16(2, 1);
+            view.setUint16(4, 3);
+            view.setUint16(6, 1);
+            view.setUint32(8, 12);
+            view.setUint16(12, 4);
+            view.setUint16(18, n * 2);
+            all.forEach(([start, end, delta], i) => {
+                view.setUint16(26 + i * 2, end);
+                view.setUint16(28 + n * 2 + i * 2, start);
+                view.setInt16(28 + n * 4 + i * 2, delta);
+            });
+            return view;
+        };
+
+        it('lets the earlier segment win where segments overlap', function() {
+            const parsed = cmap.parse(format4([[0x41, 0x42, 1], [0x42, 0x43, 10]]), 0);
+            assert.deepEqual(parsed.glyphIndexMap, { 0x41: 0x42, 0x42: 0x43, 0x43: 0x4D });
+        });
+
+        it('maps each code point once however many segments overlap', function() {
+            const parsed = cmap.parse(format4(new Array(32766).fill([0, 0xFFFE, 0])), 0);
+            assert.equal(Object.keys(parsed.glyphIndexMap).length, 0xFFFF);
+        });
+    });
+
     it('can parse CMAP table format 13', function() {
         let font;
         assert.doesNotThrow(function() {
@@ -94,6 +126,38 @@ describe('tables/cmap.mjs', function() {
             }
         };
     }
+
+    describe('makeCmapTable Format 4 segment limit', function() {
+        for (const { mappingCount, format4Length, format4SegmentCount, expectedFormat } of [
+            { mappingCount: 8188, format4Length: 65528, format4SegmentCount: 8189, expectedFormat: 4 },
+            { mappingCount: 8189, format4Length: 24, format4SegmentCount: 1, expectedFormat: 12 }
+        ]) {
+            it(`preserves ${mappingCount} BMP mappings in Format ${expectedFormat}`, function() {
+                const glyphDefs = [{ unicodes: [] }]; // .notdef
+                const expectedGlyphIndexMap = {};
+                for (let glyphIndex = 1; glyphIndex <= mappingCount; glyphIndex++) {
+                    const codePoint = 2 * glyphIndex; // Leave a gap so segments cannot merge.
+                    glyphDefs.push({ unicodes: [codePoint] });
+                    expectedGlyphIndexMap[codePoint] = glyphIndex;
+                }
+
+                const data = new DataView(Uint8Array.from(makeCmapTable(mockGlyphs(glyphDefs)).encode()).buffer);
+                const format4Offset = data.getUint32(8);
+                assert.strictEqual(data.getUint16(format4Offset), 4);
+                assert.strictEqual(data.getUint16(format4Offset + 2), format4Length);
+                assert.strictEqual(data.getUint16(format4Offset + 6), 2 * format4SegmentCount);
+                if (expectedFormat === 12) {
+                    assert.strictEqual(data.getUint32(16), format4Offset + format4Length);
+                    assert.strictEqual(data.getUint16(format4Offset + 14), 0xFFFF); // endCode
+                    assert.strictEqual(data.getUint16(format4Offset + 18), 0xFFFF); // startCode
+                }
+
+                const parsed = cmap.parse(data, 0);
+                assert.strictEqual(parsed.format, expectedFormat);
+                assert.deepStrictEqual(parsed.glyphIndexMap, expectedGlyphIndexMap);
+            });
+        }
+    });
 
     describe('makeCmapTable segment merging', function() {
         it('merges contiguous codepoints with same delta into one segment', function() {
